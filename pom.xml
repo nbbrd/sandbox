@@ -59,7 +59,7 @@
         <heylogs.version>0.19.1</heylogs.version>
 
         <!-- plugin versions -->
-        <nbbrd-maven-tools.version>1.6.0</nbbrd-maven-tools.version>
+        <nbbrd-maven-tools.version>1.6.1</nbbrd-maven-tools.version>
     </properties>
 
     <dependencies>
