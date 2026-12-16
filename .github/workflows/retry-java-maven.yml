@@ -1,0 +1,91 @@
+name: 🔁 Retry Java with Maven
+
+on:
+  workflow_run:
+    workflows: [ "⚡ Java with Maven" ]
+    types: [ completed ]
+
+permissions:
+  actions: write
+
+jobs:
+  retry-job:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    concurrency:
+      group: retry-java-maven-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+    steps:
+      - name: 🔍 Check failures and retry
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repository = $env:GITHUB_REPOSITORY
+          $runId = $env:RUN_ID
+
+          function Invoke-GitHubApi {
+            param([string[]] $ApiArguments)
+            $output = & gh api @ApiArguments
+            if ($LASTEXITCODE -ne 0) {
+              throw "GitHub API request failed with exit code $LASTEXITCODE"
+            }
+            return $output
+          }
+
+          function Test-MavenRateLimit {
+            param([string[]] $Lines)
+            $inMavenSetup = $false
+            $downloadSeen = $false
+            foreach ($line in $Lines) {
+              $line = $line -replace '^\d{4}-\d\d-\d\dT\S+\s+', ''
+              if ($line -match '^(?:##\[group\])?Run ') {
+                $inMavenSetup = $line -match '^(?:##\[group\])?Run stCarolas/setup-maven@\S+'
+                $downloadSeen = $false
+              } elseif ($inMavenSetup -and $line -match '^downloading https://repo\.maven\.apache\.org/maven2/org/apache/maven/apache-maven/([^/]+)/apache-maven-\1-bin\.tar\.gz\s*$') {
+                $downloadSeen = $true
+              } elseif ($inMavenSetup -and $downloadSeen -and $line -match '^(?:##\[error\]|Error: )Unexpected HTTP response: 429\s*$') {
+                return $true
+              }
+            }
+            return $false
+          }
+
+          $pages = (Invoke-GitHubApi @('--paginate', '--slurp', "repos/$repository/actions/runs/$runId/attempts/1/jobs?per_page=100") | Out-String) |
+            ConvertFrom-Json
+          $jobs = @($pages | ForEach-Object { $_.jobs })
+          $failedJobs = @($jobs | Where-Object { $_.conclusion -eq 'failure' })
+          $otherFailures = @($jobs | Where-Object { $_.conclusion -notin @('success', 'skipped', 'failure') })
+
+          if ($failedJobs.Count -eq 0 -or $otherFailures.Count -gt 0) {
+            'No retry: no failed jobs or another job did not complete successfully.' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+
+          foreach ($job in $failedJobs) {
+            $failedSteps = @($job.steps | Where-Object { $_.conclusion -eq 'failure' })
+            if ($failedSteps.Count -ne 1 -or $failedSteps[0].name -ne '⚙️ Checkout and Setup Maven') {
+              "No retry: job $($job.id) failed outside Maven setup." >> $env:GITHUB_STEP_SUMMARY
+              exit 0
+            }
+            $logs = @(Invoke-GitHubApi @("repos/$repository/actions/jobs/$($job.id)/logs"))
+            if (-not (Test-MavenRateLimit $logs)) {
+              "No retry: job $($job.id) did not match the Maven download rate-limit signature." >> $env:GITHUB_STEP_SUMMARY
+              exit 0
+            }
+          }
+
+          Start-Sleep -Seconds 60
+          $run = (Invoke-GitHubApi @("repos/$repository/actions/runs/$runId") | Out-String) | ConvertFrom-Json
+          if ($run.status -ne 'completed' -or $run.conclusion -ne 'failure' -or $run.run_attempt -ne 1) {
+            'No retry: the original run has changed.' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+
+          Invoke-GitHubApi @('--method', 'POST', "repos/$repository/actions/runs/$runId/rerun-failed-jobs") | Out-Null
+          "Requested one retry for failed jobs in run $runId after Maven Central returned HTTP 429." >> $env:GITHUB_STEP_SUMMARY
